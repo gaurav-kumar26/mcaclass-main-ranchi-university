@@ -1,5 +1,6 @@
 import streamlit as st
 
+from urllib.parse import urlencode
 import segno
 import io
 
@@ -7,7 +8,7 @@ import io
 @st.dialog("Share Class Link")
 def share_subject_dialog(subject_name, subject_code):
     app_domain = "mcaclass.streamlit.app"
-    join_url = f"{app_domain}/?join-code={subject_code}"
+    join_url = f"https://{app_domain}/?" + urlencode({"join-code": subject_code})
 
     st.header("Scan to Join")
 

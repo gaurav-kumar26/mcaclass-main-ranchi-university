@@ -1,8 +1,7 @@
 
 
-import dlib
+import json
 import numpy as np
-import face_recognition_models
 import streamlit as st
 
 from src.database.db import get_all_students
@@ -17,6 +16,9 @@ ATTENDANCE_THRESHOLD = 0.55
 
 @st.cache_resource
 def load_dlib_models():
+    import dlib
+    import face_recognition_models
+
     detector = dlib.get_frontal_face_detector()
 
     sp = dlib.shape_predictor(
@@ -34,10 +36,12 @@ def _parse_embedding(embedding):
     if embedding is None:
         return None
     try:
+        if isinstance(embedding, str):
+            embedding = json.loads(embedding)
         arr = np.asarray(embedding, dtype=np.float64).flatten()
     except (TypeError, ValueError):
         return None
-    if arr.size != 128:
+    if arr.size != 128 or not np.isfinite(arr).all():
         return None
     return arr
 
@@ -47,7 +51,7 @@ def get_face_database():
     X = []
     y = []
 
-    for student in get_all_students():
+    for student in get_all_students("student_id,face_embedding"):
         emb = _parse_embedding(student.get("face_embedding"))
         if emb is not None:
             X.append(emb)
@@ -109,7 +113,6 @@ def match_face_attendance(encoding, X, y):
 
 
 def train_classifier():
-    st.cache_resource.clear()
     return bool(get_face_database()[0])
 
 
@@ -131,11 +134,11 @@ def predict_student_login(class_image_np):
     return detected_student, all_students, len(encodings)
 
 
-def predict_attendance(class_image_np):
+def predict_attendance(class_image_np, face_database=None):
     """Scan a classroom photo — detect every enrolled face present."""
     encodings = get_face_embeddings(class_image_np, upsample=2)
     detected_student = {}
-    X, y = get_face_database()
+    X, y = get_face_database() if face_database is None else face_database
     all_students = sorted(set(y))
 
     if not X:

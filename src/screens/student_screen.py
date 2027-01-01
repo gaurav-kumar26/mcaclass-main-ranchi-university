@@ -6,7 +6,7 @@ from src.components.header import header_dashboard
 from src.components.footer import footer_dashboard
 from PIL import Image
 import numpy as np
-from src.pipelines.face_pipeline import predict_student_login, get_face_embeddings, train_classifier
+from src.pipelines.face_pipeline import predict_student_login, get_face_embeddings
 from src.pipelines.voice_pipeline import get_voice_embedding
 from src.database.db import get_all_students, create_student, get_student_subjects, get_student_attendance, unenroll_student_to_subject
 import time
@@ -130,7 +130,7 @@ def student_screen():
 
     if photo_source and not st.session_state.get(processed_key) and not st.session_state.get(register_key):
         st.session_state[processed_key] = True
-        img = np.array(Image.open(photo_source))
+        img = np.array(Image.open(photo_source).convert('RGB'))
 
         with st.spinner('AI is scanning..'):
             detected, all_ids, num_faces = predict_student_login(img)
@@ -187,7 +187,7 @@ def student_screen():
             if st.button('Create Account', type='primary', key='student_create_account'):
                 if new_name:
                     with st.spinner('Creating profile..'):
-                        img = np.array(Image.open(photo_source))
+                        img = np.array(Image.open(photo_source).convert('RGB'))
                         encodings = get_face_embeddings(img)
                         if encodings:
                             face_emb = encodings[0].tolist()
@@ -203,7 +203,6 @@ def student_screen():
                             )
 
                             if response_data:
-                                train_classifier()
                                 reset_student_face_login()
                                 st.session_state.is_logged_in = True
                                 st.session_state.user_role = 'student'

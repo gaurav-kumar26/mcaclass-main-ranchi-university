@@ -1,17 +1,20 @@
-from resemblyzer import VoiceEncoder, preprocess_wav
 import numpy as np
 import io
-import librosa
+import json
 import streamlit as st
 
 # Cosine similarity on normalized resemblyzer embeddings
 VOICE_MATCH_THRESHOLD = 0.62
-# Must be within this margin of the strongest match (reduces false positives)
-VOICE_RELATIVE_MARGIN = 0.08
+# Near-tie only: reject when the top two scores are this close. Do not reject a clear winner.
+VOICE_RELATIVE_MARGIN = 0.03
 
 
 @st.cache_resource
 def load_voice_encoder():
+    import torch
+    from resemblyzer import VoiceEncoder
+
+    torch.set_num_threads(1)
     return VoiceEncoder()
 
 
@@ -26,72 +29,123 @@ def _normalize(vec):
 def _parse_voice_embedding(embedding):
     if embedding is None:
         return None
+    if isinstance(embedding, str):
+        try:
+            embedding = json.loads(embedding)
+        except (TypeError, ValueError, json.JSONDecodeError):
+            return None
     try:
         arr = np.asarray(embedding, dtype=np.float64).flatten()
     except (TypeError, ValueError):
         return None
-    if arr.size < 64 or np.linalg.norm(arr) < 1e-6:
+    if arr.size != 256 or not np.isfinite(arr).all() or np.linalg.norm(arr) < 1e-6:
         return None
     return arr
 
 
-def _similarity(query_emb, stored_emb):
-    return float(np.dot(_normalize(query_emb), _normalize(stored_emb)))
+def _prepare_profiles(parsed):
+    ids = list(parsed)
+    if not ids:
+        return ids, np.empty((0, 0))
+    matrix = np.stack(list(parsed.values())).astype(np.float64, copy=False)
+    norms = np.linalg.norm(matrix, axis=1, keepdims=True)
+    matrix /= np.where(norms < 1e-9, 1.0, norms)
+    return ids, matrix
 
 
 def has_valid_voice_profile(embedding):
     return _parse_voice_embedding(embedding) is not None
 
 
+def _embed_wav(encoder, audio):
+    from resemblyzer import preprocess_wav
+
+    try:
+        wav = preprocess_wav(np.asarray(audio, dtype=np.float32))
+        if wav is None or len(wav) < 1600:
+            wav = np.asarray(audio, dtype=np.float32).flatten()
+        if len(wav) < 1600:
+            return None
+        return encoder.embed_utterance(wav)
+    except Exception:
+        try:
+            wav = np.asarray(audio, dtype=np.float32).flatten()
+            if len(wav) < 1600:
+                return None
+            return encoder.embed_utterance(wav)
+        except Exception:
+            return None
+
+
 def get_voice_embedding(audio_bytes):
     try:
         encoder = load_voice_encoder()
+        import librosa
         audio, sr = librosa.load(io.BytesIO(audio_bytes), sr=16000)
-        wav = preprocess_wav(audio)
-        embedding = encoder.embed_utterance(wav)
+        embedding = _embed_wav(encoder, audio)
+        if embedding is None:
+            st.error('Voice recog error')
+            return None
         return embedding.tolist()
     except Exception:
         st.error('Voice recog error')
         return None
 
 
-def _collect_query_embeddings(encoder, audio, sr):
-    """Build several embeddings from one recording (full clip, segments, windows)."""
-    queries = []
+def _speech_regions(audio, sr):
+    """Non-overlapping speech regions separated by silence."""
+    min_len = int(sr * 0.25)
+    regions = []
 
     try:
-        queries.append(encoder.embed_utterance(preprocess_wav(audio)))
+        import librosa
+        intervals = librosa.effects.split(audio, top_db=30)
     except Exception:
-        pass
+        intervals = np.array([[0, len(audio)]]) if len(audio) else np.array([]).reshape(0, 2)
 
-    for start, end in librosa.effects.split(audio, top_db=20):
-        if (end - start) < int(sr * 0.35):
+    for start, end in intervals:
+        if int(end - start) < min_len:
             continue
-        try:
-            queries.append(
-                encoder.embed_utterance(preprocess_wav(audio[start:end]))
-            )
-        except Exception:
-            continue
+        regions.append((int(start), int(end)))
 
-    window = int(1.5 * sr)
-    hop = int(0.75 * sr)
-    for start in range(0, max(1, len(audio) - window), hop):
-        chunk = audio[start : start + window]
-        if len(chunk) < int(0.5 * sr):
-            continue
-        try:
-            queries.append(encoder.embed_utterance(preprocess_wav(chunk)))
-        except Exception:
-            continue
+    if not regions and len(audio) >= min_len:
+        regions.append((0, len(audio)))
+    return regions
 
-    return queries
+
+def assign_segment_match(
+    query_emb,
+    parsed,
+    threshold=VOICE_MATCH_THRESHOLD,
+    relative_margin=VOICE_RELATIVE_MARGIN,
+):
+    """
+    Compare one speech segment to all enrolled voices.
+    At most one student wins the segment.
+    Runner-up is never marked present, even if above threshold.
+    """
+    ids, matrix = _prepare_profiles(parsed) if isinstance(parsed, dict) else parsed
+    if not ids:
+        return None, [], "unmatched"
+    scores = matrix @ _normalize(query_emb)
+    ranked = list(zip(ids, scores.tolist()))
+    ranked.sort(key=lambda item: item[1], reverse=True)
+
+    best_sid, best_score = ranked[0]
+    second_score = ranked[1][1] if len(ranked) > 1 else 0.0
+
+    if best_score < threshold:
+        return None, ranked, "unmatched"
+    if (best_score - second_score) < relative_margin:
+        return None, ranked, "uncertain"
+    return best_sid, ranked, "present"
 
 
 def process_bulk_audio(audio_bytes, candidates_dict, threshold=VOICE_MATCH_THRESHOLD):
     """
-    Score every enrolled student independently (not winner-takes-all per segment).
-    Returns {student_id: best_similarity} for all students with voice profiles.
+    One speaker in a short recording is matched from the full utterance
+    (same embedding path as enrollment). Multiple silence-separated utterances
+    are matched independently; each is assigned to at most one student.
     """
     try:
         parsed = {}
@@ -101,47 +155,76 @@ def process_bulk_audio(audio_bytes, candidates_dict, threshold=VOICE_MATCH_THRES
                 parsed[int(sid)] = vec
 
         if not parsed:
-            return {}
+            return {}, {}
+
+        profiles = _prepare_profiles(parsed)
+        student_scores = {sid: 0.0 for sid in parsed}
+        decisions = {sid: "absent" for sid in parsed}
 
         encoder = load_voice_encoder()
+        import librosa
         audio, sr = librosa.load(io.BytesIO(audio_bytes), sr=16000)
 
-        if len(audio) < int(sr * 0.3):
-            return {sid: 0.0 for sid in parsed}
+        if len(audio) < int(sr * 0.2):
+            return {}, {}
 
-        queries = _collect_query_embeddings(encoder, audio, sr)
-        if not queries:
-            return {sid: 0.0 for sid in parsed}
+        regions = _speech_regions(audio, sr)
+        query_wavs = []
+        if len(regions) <= 1:
+            query_wavs.append(audio)
+        else:
+            for start, end in regions:
+                query_wavs.append(audio[start:end])
 
-        student_scores = {sid: 0.0 for sid in parsed}
+        embeddings = []
+        for wav in query_wavs:
+            embedding = _embed_wav(encoder, wav)
+            if embedding is not None and np.isfinite(embedding).all():
+                embeddings.append(embedding)
+        if not embeddings:
+            embedding = _embed_wav(encoder, audio)
+            if embedding is None or not np.isfinite(embedding).all():
+                return {}, {}
+            embeddings.append(embedding)
 
-        for query_emb in queries:
-            for sid, stored in parsed.items():
-                sim = _similarity(query_emb, stored)
+        for query_emb in embeddings:
+            winner_id, ranked, decision = assign_segment_match(
+                query_emb, profiles, threshold=threshold
+            )
+            for sid, sim in ranked:
                 if sim > student_scores[sid]:
                     student_scores[sid] = sim
 
-        return student_scores
+            if decision == "present" and winner_id is not None:
+                decisions[winner_id] = "present"
+            elif decision == "uncertain" and ranked:
+                top_sid = ranked[0][0]
+                if decisions.get(top_sid) != "present":
+                    decisions[top_sid] = "uncertain"
+
+        return student_scores, decisions
     except Exception:
         st.error('Bulk process error')
-        return {}
+        return {}, {}
 
 
 def classify_voice_presence(
     student_scores,
     threshold=VOICE_MATCH_THRESHOLD,
     relative_margin=VOICE_RELATIVE_MARGIN,
+    decisions=None,
 ):
-    """
-    Mark present only if similarity is high enough AND close to the top match.
-    Stops marking silent students who only get weak background similarity.
-    """
+    """Present only the unique best match per recording/segment, never the runner-up."""
+    if decisions is not None:
+        return {sid: decisions.get(sid) == "present" for sid in student_scores}
+
     if not student_scores:
         return {}
 
-    max_score = max(student_scores.values())
-    if max_score < threshold:
-        return {sid: False for sid in student_scores}
-
-    cutoff = max(threshold, max_score - relative_margin)
-    return {sid: score >= cutoff for sid, score in student_scores.items()}
+    ranked = sorted(student_scores.items(), key=lambda item: item[1], reverse=True)
+    best_sid, best_score = ranked[0]
+    second_score = ranked[1][1] if len(ranked) > 1 else 0.0
+    presence = {sid: False for sid in student_scores}
+    if best_score >= threshold and (best_score - second_score) >= relative_margin:
+        presence[best_sid] = True
+    return presence
