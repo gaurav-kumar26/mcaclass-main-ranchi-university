@@ -15,18 +15,26 @@ import pandas as pd
 
 from src.components.dialog_attendance_results import show_attendance_result
 from datetime import datetime
+
+
+def _clear_results():
+    st.session_state.pop('voice_attendance_results', None)
+
+
 @st.dialog('Voice Attendance')
 def voice_attendance_dialog(selected_subject_id):
     st.write('Record audio of students saying I am present. Then AI will recognize the students')
 
 
-    audio_data = None
-
-    audio_data = st.audio_input("Record classroom audio")
+    audio_data = st.audio_input("Record classroom audio", on_change=_clear_results)
 
     if st.button('Analyze Audio', width='stretch', type='primary'):
+        _clear_results()
+        if not audio_data:
+            st.warning('Record classroom audio first.')
+            return
         with st.spinner('Prcessing Audio data'):
-            enrolled_res = supabase.table('subject_students').select("*, students(*)").eq('subject_id',selected_subject_id ).execute()
+            enrolled_res = supabase.table('subject_students').select("students!inner(student_id,name,voice_embedding)").eq('subject_id',selected_subject_id ).execute()
             enrolled_students = enrolled_res.data
 
             if not enrolled_students:
@@ -64,35 +72,43 @@ def voice_attendance_dialog(selected_subject_id):
                 st.error('No enrolled students have voice profiles registerd')
                 return
             
-            audio_bytes = audio_data.read()
+            audio_bytes = audio_data.getvalue()
 
-            student_scores = process_bulk_audio(audio_bytes, candidates_dict)
-            presence = classify_voice_presence(student_scores)
+            student_scores, decisions = process_bulk_audio(audio_bytes, candidates_dict)
+            if not student_scores:
+                st.warning('No usable voice matches could be evaluated. Check profiles and recording.')
+                return
+            presence = classify_voice_presence(student_scores, decisions=decisions)
 
             results, attendance_to_log = [], []
 
             current_timestamp = datetime.now().strftime("%Y-%m-%dT%H:%M:%S")
-            max_score = max(student_scores.values()) if student_scores else 0.0
-            cutoff = max(VOICE_MATCH_THRESHOLD, max_score - VOICE_RELATIVE_MARGIN)
 
             for node in enrolled_students:
                 student = node['students']
                 sid = int(student['student_id'])
                 score = float(student_scores.get(sid, 0.0))
                 is_present = presence.get(sid, False)
+                decision = decisions.get(sid, "absent")
 
                 if is_present:
                     source = f"{score:.3f}"
+                    status = "✅ Present"
+                elif decision == "uncertain":
+                    source = f"{score:.3f} (ambiguous; not unique vs next-best)"
+                    status = "⚠️ Uncertain"
                 elif score < VOICE_MATCH_THRESHOLD:
                     source = f"{score:.3f} (need ≥{VOICE_MATCH_THRESHOLD})"
+                    status = "❌ Absent"
                 else:
-                    source = f"{score:.3f} (need ≥{cutoff:.3f}, top {max_score:.3f})"
+                    source = f"{score:.3f} (not unique match, margin {VOICE_RELATIVE_MARGIN})"
+                    status = "❌ Absent"
 
                 results.append({
                     "Name": student['name'],
                     "ID": student['student_id'],
                     "Source": source,
-                    "Status": "✅ Present" if is_present else "❌ Absent",
+                    "Status": status,
                 })
 
                 attendance_to_log.append({

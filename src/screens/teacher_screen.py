@@ -1,3 +1,5 @@
+from io import BytesIO
+from PIL import Image
 import streamlit as st
 
 from src.ui.base_layout import style_background_dashboard, style_base_layout
@@ -10,7 +12,7 @@ from src.components.dialog_create_subject import create_subject_dialog
 from src.components.dialog_share_subject import share_subject_dialog
 from src.components.dialog_add_photo import add_photos_dialog
 
-from src.pipelines.face_pipeline import predict_attendance
+from src.pipelines.face_pipeline import get_face_database, predict_attendance
 from src.components.dialog_attendance_results import attendance_result_dialog
 import numpy as np
 
@@ -22,6 +24,15 @@ from src.database.config import supabase
 
 
 from src.components.dialog_voice_attendance import voice_attendance_dialog
+
+def _switch_tab(tab):
+    st.session_state.current_teacher_tab = tab
+
+
+def _clear_photos():
+    st.session_state.attendance_images = []
+
+
 def teacher_screen():
 
     style_background_dashboard()
@@ -47,7 +58,9 @@ def teacher_dashboard():
         st.subheader(f"""Welcome, {teacher_data['name']} """)
         if st.button("Logout", type='secondary', key='loginbackbtn', shortcut="control+backspace"):
             st.session_state['is_logged_in'] = False
-            del st.session_state.teacher_data 
+            del st.session_state.teacher_data
+            _clear_photos()
+            st.session_state.pop("voice_attendance_results", None)
             st.rerun()
 
 
@@ -60,21 +73,18 @@ def teacher_dashboard():
 
     with tab1:
         type1 = "primary" if st.session_state.current_teacher_tab == 'take_attendance' else "tertiary"
-        if st.button('Take Attendance',type=type1, width='stretch', icon=':material/ar_on_you:'):
-            st.session_state.current_teacher_tab = 'take_attendance'
-            st.rerun()
+        st.button('Take Attendance',type=type1, width='stretch', icon=':material/ar_on_you:',
+                  on_click=_switch_tab, args=('take_attendance',))
 
     with tab2:
         type2 = "primary" if st.session_state.current_teacher_tab == 'manage_subjects' else "tertiary"
-        if st.button('Manage Subjects', type=type2, width='stretch', icon=':material/book_ribbon:'):
-            st.session_state.current_teacher_tab = 'manage_subjects'
-            st.rerun()
+        st.button('Manage Subjects', type=type2, width='stretch', icon=':material/book_ribbon:',
+                  on_click=_switch_tab, args=('manage_subjects',))
 
     with tab3:
         type3 = "primary" if st.session_state.current_teacher_tab == 'attendance_records' else "tertiary"
-        if st.button('Attendance Records',type=type3, width='stretch', icon=':material/cards_stack:'):
-            st.session_state.current_teacher_tab = 'attendance_records'
-            st.rerun()
+        st.button('Attendance Records',type=type3, width='stretch', icon=':material/cards_stack:',
+                  on_click=_switch_tab, args=('attendance_records',))
 
 
     st.divider()
@@ -131,73 +141,68 @@ def teacher_tab_take_attendance():
     c1, c2, c3 = st.columns(3)
 
     with c1:
-        if st.button('Clear all photos', width='stretch', type='tertiary', icon=':material/delete:', disabled=not has_photos):
-            st.session_state.attendance_images = []
-            st.rerun()
+        st.button('Clear all photos', width='stretch', type='tertiary', icon=':material/delete:', disabled=not has_photos,
+                  on_click=_clear_photos)
 
 
     with c2:
         
         if st.button('Run Face Analysis', width='stretch', type='secondary', icon=':material/analytics:', disabled=not has_photos):
             with st.spinner('Deep scanning classroom photos...'):
-                all_detected_ids = {}
-
-                for idx, img in enumerate(st.session_state.attendance_images):
-                    img_np = np.array(img.convert('RGB'))
-                    detected, _, _ = predict_attendance(img_np)
-
-
-                    if detected:
-                        for sid in detected.keys():
-                            student_id = int(sid)
-
-                            all_detected_ids.setdefault(student_id, []).append(f"Photo {idx+1}")
-
-                enrolled_res = supabase.table('subject_students').select("*, students(*)").eq('subject_id',selected_subject_id ).execute()
-                enrolled_students = enrolled_res.data
-
+                enrolled_students = (
+                    supabase.table('subject_students')
+                    .select('students!inner(student_id,name)')
+                    .eq('subject_id', selected_subject_id).execute().data
+                )
                 if not enrolled_students:
                     st.warning('No students enrolled in this course')
                 else:
-
-                    results, attendance_to_log  = [], []
-
-                    current_timestamp = datetime.now().strftime("%Y-%m-%dT%H:%M:%S")
-
-
-                    for node in enrolled_students:
-                        student = node['students']
-                        sources = all_detected_ids.get(int(student['student_id']), [])
-                        is_present= len(sources) > 0
-
-                        results.append({
-                            "Name": student['name'],
-                            "ID": student['student_id'],
-                            "Source": ", ".join(sources) if is_present else "-",
-                            "Status": "✅ Present" if is_present else "❌ Absent"
-                        })
-
-                        attendance_to_log.append({
-                            'student_id': student['student_id'],
-                            'subject_id': selected_subject_id,
-                            'timestamp': current_timestamp,
-                            'is_present': bool(is_present)
-                        })
-
-                attendance_result_dialog(pd.DataFrame(results), attendance_to_log)
+                    _scan_photos(enrolled_students, selected_subject_id)
 
     with c3:
         if st.button('Use Voice Attendance', type='primary', width='stretch', icon=':material/mic:'):
+            st.session_state.pop('voice_attendance_results', None)
             voice_attendance_dialog(selected_subject_id)
 
 
+def _scan_photos(enrolled_students, selected_subject_id):
+    face_database = get_face_database()
+    if not face_database[0]:
+        st.warning('No usable face profiles found.')
+        return
+    all_detected_ids = {}
+
+    for idx, data in enumerate(st.session_state.attendance_images):
+        with Image.open(BytesIO(data)) as image:
+            detected, _, _ = predict_attendance(np.asarray(image.convert('RGB')), face_database)
+        for sid in detected:
+            all_detected_ids.setdefault(int(sid), []).append(f"Photo {idx+1}")
+
+    results, attendance_to_log  = [], []
+
+    current_timestamp = datetime.now().strftime("%Y-%m-%dT%H:%M:%S")
 
 
+    for node in enrolled_students:
+        student = node['students']
+        sources = all_detected_ids.get(int(student['student_id']), [])
+        is_present= len(sources) > 0
 
+        results.append({
+            "Name": student['name'],
+            "ID": student['student_id'],
+            "Source": ", ".join(sources) if is_present else "-",
+            "Status": "✅ Present" if is_present else "❌ Absent"
+        })
 
+        attendance_to_log.append({
+            'student_id': student['student_id'],
+            'subject_id': selected_subject_id,
+            'timestamp': current_timestamp,
+            'is_present': bool(is_present)
+        })
 
-
-
+    attendance_result_dialog(pd.DataFrame(results), attendance_to_log)
 
 
 def teacher_tab_manage_subjects():
@@ -219,18 +224,18 @@ def teacher_tab_manage_subjects():
                 ("🫂", "Students", sub['total_students']),
                 ("🕰️", "Classes", sub['total_classes']),
             ]
-        def share_btn():
-            if st.button(f"Share Code: {sub['name']}", key=f"share_{sub['subject_code']}", icon=":material/share:"):
-                share_subject_dialog(sub['name'], sub['subject_code'])
-            st.space()
+            def share_btn():
+                if st.button(f"Share Code: {sub['name']}", key=f"share_{sub['subject_code']}", icon=":material/share:"):
+                    share_subject_dialog(sub['name'], sub['subject_code'])
+                st.space()
 
-        subject_card(
-            name = sub['name'],
-            code = sub['subject_code'],
-            section = sub['section'],
-            stats=stats,
-            footer_callback=share_btn
-        )
+            subject_card(
+                name = sub['name'],
+                code = sub['subject_code'],
+                section = sub['section'],
+                stats=stats,
+                footer_callback=share_btn
+            )
     else:
         st.info("NO SUBJECTS FOUND. CREATE ONE ABOVE")
 

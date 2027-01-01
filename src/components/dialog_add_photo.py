@@ -1,7 +1,32 @@
 import streamlit as st
-from src.database.config import supabase
+from io import BytesIO
 from PIL import Image
-import time
+
+
+MAX_PHOTOS = 10
+MAX_TOTAL_BYTES = 32 * 1024 * 1024
+MAX_PIXELS = 12_500_000
+
+
+def _add_photo(upload):
+    photos = st.session_state.attendance_images
+    if len(photos) >= MAX_PHOTOS or upload.size + sum(map(len, photos)) > MAX_TOTAL_BYTES:
+        st.warning("Keep the batch within 10 photos and 32 MiB.")
+        return False
+    data = upload.getvalue()
+    if data in photos:
+        return False
+    try:
+        with Image.open(BytesIO(data), formats=("JPEG", "PNG")) as image:
+            if image.width * image.height > MAX_PIXELS:
+                st.warning("Choose a photo up to 12.5 megapixels.")
+                return False
+            image.load()
+    except (OSError, ValueError, Image.DecompressionBombError):
+        st.warning("Unable to read photo.")
+        return False
+    photos.append(data)
+    return True
 
 
 @st.dialog("Capture or upload photos")
@@ -28,8 +53,7 @@ def add_photos_dialog():
 
     if st.session_state.photo_tab == 'camera':
         cam_photo = st.camera_input('Take Snapshot', key='dialog_cam')
-        if cam_photo:
-            st.session_state.attendance_images.append(Image.open(cam_photo))
+        if cam_photo and _add_photo(cam_photo):
             st.toast('Photo Captured')
             st.rerun()
 
@@ -38,11 +62,17 @@ def add_photos_dialog():
         uploaded_files = st.file_uploader( 'choose image files', type=['jpg', 'png', 'jpeg' ], accept_multiple_files=True, key='dialog_upload')
 
         if uploaded_files:
-            for f in uploaded_files:
-                st.session_state.attendance_images.append(Image.open(f))
-            
-            st.toast('Photo Uploaded Successfully')
-            st.rerun()
+            added = False
+            skipped = False
+            for upload in uploaded_files:
+                if _add_photo(upload):
+                    added = True
+                else:
+                    skipped = True
+            if added:
+                st.toast('Photo Uploaded Successfully')
+                if not skipped:
+                    st.rerun()
 
     st.divider()
     if st.button('Done', type='primary', width='stretch'):

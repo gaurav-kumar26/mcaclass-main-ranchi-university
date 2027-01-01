@@ -1,9 +1,11 @@
-streamlit
+# Community Cloud: use Python 3.11 (matches the local venv).
+--extra-index-url https://download.pytorch.org/whl/cpu
+torch==2.8.0+cpu ; sys_platform == "linux" and platform_machine == "x86_64"
+streamlit>=1.58,<2
 numpy==1.26.4
 pandas
-scikit-learn
 dlib-bin
-git+https://github.com/ageitgey/face_recognition_models
+face-recognition-models==0.3.0
 setuptools<70.0.0
 supabase
 bcrypt
@@ -11,6 +13,6 @@ segno
 pillow
 
 librosa==0.10.1
-resemblyzer
-webrtcvad-wheels
-opencv-python==4.9.0.80
+resemblyzer==0.1.4
+# Resemblyzer installs webrtcvad on Linux. Avoid two providers there.
+webrtcvad-wheels ; sys_platform == "win32"
